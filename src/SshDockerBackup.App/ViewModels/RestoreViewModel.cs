@@ -453,7 +453,7 @@ public sealed partial class RestoreViewModel : OperationViewModelBase
 
             HasError = outcome.Failed > 0;
             StatusMessage = outcome.Failed == 0
-                ? $"Restored {outcome.Restored} container(s)."
+                ? $"Restored {outcome.Restored} item(s)."
                 : $"Restored {outcome.Restored}, failed {outcome.Failed}. See the Log tab.";
 
             if (outcome.Messages.Count > 0)

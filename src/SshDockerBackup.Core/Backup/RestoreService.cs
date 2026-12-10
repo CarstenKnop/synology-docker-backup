@@ -306,7 +306,7 @@ public sealed class RestoreService(
         if (options.RecreateContainers && options.RegisterSynologyProjects)
         {
             progress?.Report(new BackupProgress("Registering projects", "Container Manager"));
-            failed += await RegisterProjectsAsync(containers, messages, ct).ConfigureAwait(false);
+            failed += await RegisterProjectsAsync(containers, manifest, options, messages, ct).ConfigureAwait(false);
         }
 
         progress?.Report(new BackupProgress("Finished", $"{restored} restored, {failed} failed",
@@ -525,13 +525,14 @@ public sealed class RestoreService(
 
         if (remoteFile is null) return;
 
-        // Only the generated file needs this. It declares its networks "external: true", so they
-        // must already exist. The project's own file usually declares compose-managed networks, and
-        // compose refuses to adopt a network it did not create — it checks for its own label and
-        // fails with "has incorrect label com.docker.compose.network". Pre-creating one there
-        // actively breaks the restore.
-        if (!usedOriginal)
-            await EnsureNetworksAsync(container, manifest, messages, ct).ConfigureAwait(false);
+        // The generated file declares its networks "external: true", so they must already exist.
+        // The project's own file usually declares compose-managed networks instead, and left alone
+        // compose creates those with whatever subnet Docker hands out next, which is rarely the one
+        // they had. So they are pre-created as they were, carrying compose's own labels: compose
+        // checks com.docker.compose.network and .project before adopting a network it did not make,
+        // and refuses with "has incorrect label" when they are missing.
+        var createdNetworks = await EnsureNetworksAsync(container, manifest, messages,
+            keepComposeLabels: usedOriginal, ct).ConfigureAwait(false);
 
         var compose = await ResolveComposeCommandAsync(ct).ConfigureAwait(false);
 
@@ -568,10 +569,28 @@ public sealed class RestoreService(
 
         var result = await ssh.RunAsync(command, Elevate, ct).ConfigureAwait(false);
 
+        // Should a compose version judge the pre-created networks differently after all, losing the
+        // original addressing is better than losing the container: drop what was just created, let
+        // compose make its own, and say so.
+        if (!result.Success && usedOriginal && createdNetworks.Count > 0 && IsNetworkLabelRefusal(result.StdErr))
+        {
+            log.LogWarning("Compose would not adopt the pre-created network(s) {Networks}; letting it create them itself",
+                string.Join(", ", createdNetworks));
+
+            foreach (var network in createdNetworks)
+                await ssh.RunAsync($"docker network rm {SshSession.Quote(network)}", Elevate, ct).ConfigureAwait(false);
+
+            messages.Add(new RestoreNote(
+                $"{container.Name}: compose would not reuse network(s) {string.Join(", ", createdNetworks)} " +
+                "with their original addresses, so it created them with new ones.",
+                RestoreNoteKind.Note));
+
+            result = await ssh.RunAsync(command, Elevate, ct).ConfigureAwait(false);
+        }
+
         if (!result.Success)
         {
-            var hint = result.StdErr.Contains("was not created by compose", StringComparison.OrdinalIgnoreCase) ||
-                       result.StdErr.Contains("incorrect label com.docker.compose.network", StringComparison.OrdinalIgnoreCase)
+            var hint = IsNetworkLabelRefusal(result.StdErr)
                 ? $"{Environment.NewLine}A network exists that compose did not create, so it will not adopt it. " +
                   $"Remove it and run this again: docker network rm <name>"
                 : "";
@@ -589,11 +608,6 @@ public sealed class RestoreService(
         // container is back — see RegisterProjectsAsync.
     }
 
-    /// <summary>
-    /// Puts back the Container Manager project entries, which are DSM's own bookkeeping rather than
-    /// anything Docker knows about. Done once per run, after every container exists, so DSM adopts
-    /// them all in one go.
-    /// </summary>
     /// <summary>
     /// Builds a freshly registered project, retrying a refusal. Projects are registered one after
     /// another and each build starts work of its own inside DSM, so a build issued while the last
@@ -614,15 +628,40 @@ public sealed class RestoreService(
                 "DSM would not build project {Id}; waiting and trying again (attempt {Next} of {Total})",
                 id, attempt + 1, attempts);
 
-            await Task.Delay(TimeSpan.FromSeconds(2), ct).ConfigureAwait(false);
+            await Task.Delay(TimeSpan.FromSeconds(5 * attempt), ct).ConfigureAwait(false);
         }
 
         return false;
     }
 
+    /// <summary>
+    /// The members of a compose project that a Build would start against the user's wishes: every
+    /// container of that project in the backup that was stopped at backup time, or that this
+    /// restore did not select at all. Empty when run state is not being preserved.
+    /// </summary>
+    internal static List<string> ProjectMembersLeftStopped(
+        string project, IReadOnlyList<ContainerBackup> restored, BackupManifest manifest, RestoreOptions options)
+    {
+        if (!options.PreserveRunningState) return [];
+
+        var selected = restored.Select(c => c.Name).ToHashSet(StringComparer.Ordinal);
+
+        return manifest.Containers
+            .Where(c => string.Equals(c.ComposeProject, project, StringComparison.Ordinal))
+            .Where(c => !c.WasRunning || !selected.Contains(c.Name))
+            .Select(c => c.Name)
+            .ToList();
+    }
+
+    /// <summary>
+    /// Puts back the Container Manager project entries, which are DSM's own bookkeeping rather than
+    /// anything Docker knows about. Done once per run, after every container exists, so DSM adopts
+    /// them all in one go.
+    /// </summary>
     /// <returns>How many projects could not be registered, so the run can report them as failures.</returns>
     private async Task<int> RegisterProjectsAsync(
-        IReadOnlyList<ContainerBackup> containers, List<RestoreNote> messages, CancellationToken ct)
+        IReadOnlyList<ContainerBackup> containers, BackupManifest manifest, RestoreOptions options,
+        List<RestoreNote> messages, CancellationToken ct)
     {
         var failures = 0;
 
@@ -676,6 +715,23 @@ public sealed class RestoreService(
                         $"{name}: could not be re-registered with Container Manager. Add it by hand " +
                         $"with Project > Create pointing at {path}; the compose file is already there.",
                         RestoreNoteKind.Problem));
+                    continue;
+                }
+
+                // Build is "compose up" on the whole project: it starts every service in it, not
+                // just the ones this restore brought up. A project with a member that was stopped
+                // at backup time (a database kept off on purpose, say) must therefore not be built,
+                // or Preserve run state is quietly undone at the very last step.
+                if (ProjectMembersLeftStopped(name, containers, manifest, options) is { Count: > 0 } stopped)
+                {
+                    log.LogInformation(
+                        "Registered project {Name} but not building it, because {Stopped} must stay stopped",
+                        name, string.Join(", ", stopped));
+                    messages.Add(new RestoreNote(
+                        $"{name}: re-registered as a Container Manager project but not built, because " +
+                        "Build would also start " + string.Join(", ", stopped) + ", which was stopped when " +
+                        "the backup was taken or was not part of this restore. The project shows as stopped until you build or start it yourself.",
+                        RestoreNoteKind.Note));
                     continue;
                 }
 
@@ -790,8 +846,13 @@ public sealed class RestoreService(
     /// this, compose would either fail on the external declaration or quietly place the container
     /// on its own project network, where the peers that used to reach it by name cannot.
     /// </summary>
-    private async Task EnsureNetworksAsync(ContainerBackup container, BackupManifest manifest, List<RestoreNote> messages, CancellationToken ct)
+    /// <returns>The networks this call created, so a caller can take them back.</returns>
+    private async Task<List<string>> EnsureNetworksAsync(
+        ContainerBackup container, BackupManifest manifest, List<RestoreNote> messages,
+        bool keepComposeLabels, CancellationToken ct)
     {
+        var created = new List<string>();
+
         foreach (var network in container.Networks.Where(n => !string.IsNullOrWhiteSpace(n)))
         {
             var exists = await ssh.RunAsync(
@@ -807,9 +868,13 @@ public sealed class RestoreService(
             var definition = manifest.Networks.FirstOrDefault(n =>
                 string.Equals(n.Name, network, StringComparison.Ordinal));
 
+            // With the project's own compose file, a network the backup knows nothing about is
+            // compose's to create: a bare "docker network create" would only stop it adopting it.
+            if (keepComposeLabels && definition is null) continue;
+
             var command = definition is null
                 ? $"docker network create {SshSession.Quote(network)}"
-                : BuildNetworkCreateCommand(definition);
+                : BuildNetworkCreateCommand(definition, keepComposeLabels);
 
             if (definition is null)
             {
@@ -822,26 +887,35 @@ public sealed class RestoreService(
                 log.LogInformation("Creating network {Network} as it was: {Command}", network, command);
             }
 
-            var created = await ssh.RunAsync(command, Elevate, ct).ConfigureAwait(false);
+            var result = await ssh.RunAsync(command, Elevate, ct).ConfigureAwait(false);
 
-            if (created.Success)
+            if (result.Success)
             {
+                created.Add(network);
                 messages.Add($"{container.Name}: created missing network {network}.");
             }
             else
             {
                 // Not fatal on its own; compose will report it far more clearly if it matters.
-                log.LogWarning("Could not create network {Network}: {Error}", network, created.StdErr);
-                messages.Add($"{container.Name}: could not create network {network} — {created.StdErr.Trim()}");
+                log.LogWarning("Could not create network {Network}: {Error}", network, result.StdErr);
+                messages.Add($"{container.Name}: could not create network {network} — {result.StdErr.Trim()}");
             }
         }
+
+        return created;
     }
 
+    private static bool IsNetworkLabelRefusal(string stderr) =>
+        stderr.Contains("was not created by compose", StringComparison.OrdinalIgnoreCase) ||
+        stderr.Contains("incorrect label com.docker.compose.network", StringComparison.OrdinalIgnoreCase);
+
     /// <summary>
-    /// Rebuilds a network as it was, addressing included. Compose's own labels are dropped: leaving
-    /// them on a network compose did not create is what makes it refuse to adopt it later.
+    /// Rebuilds a network as it was, addressing included. For a generated compose file, which
+    /// declares the network external, compose's labels are dropped so a later "docker compose up"
+    /// from the project folder does not mistake it for one of its own with different settings.
+    /// For the project's own compose file they are kept, because that is what lets compose adopt it.
     /// </summary>
-    private static string BuildNetworkCreateCommand(NetworkDefinition definition)
+    internal static string BuildNetworkCreateCommand(NetworkDefinition definition, bool keepComposeLabels = false)
     {
         var sb = new StringBuilder("docker network create");
         sb.Append(" --driver ").Append(SshSession.Quote(definition.Driver));
@@ -865,7 +939,7 @@ public sealed class RestoreService(
             sb.Append(" --opt ").Append(SshSession.Quote($"{option.Key}={option.Value}"));
 
         foreach (var label in definition.Labels
-                     .Where(l => !l.Key.StartsWith("com.docker.compose.", StringComparison.Ordinal)))
+                     .Where(l => keepComposeLabels || !l.Key.StartsWith("com.docker.compose.", StringComparison.Ordinal)))
         {
             sb.Append(" --label ").Append(SshSession.Quote($"{label.Key}={label.Value}"));
         }
