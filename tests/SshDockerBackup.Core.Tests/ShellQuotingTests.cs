@@ -1,4 +1,4 @@
-using SshDockerBackup.Core.Ssh;
+﻿using SshDockerBackup.Core.Ssh;
 using Xunit;
 
 namespace SshDockerBackup.Core.Tests;
@@ -98,6 +98,33 @@ public class ShellQuotingTests
         Assert.Contains("/usr/local/bin", plain, StringComparison.Ordinal);
         Assert.Contains("docker ps", plain, StringComparison.Ordinal);
         Assert.DoesNotContain("sudo", plain, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// Regression test. The multi-line scripts are C# raw strings and take their line endings from
+    /// the source file, so a Windows checkout compiled CRLF into them and /bin/sh on the NAS failed
+    /// with a "command not found" on the carriage return -- which silently broke the folder browser,
+    /// and with it the restore. A carriage return must never reach the remote shell.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void BuildCommandNeverSendsACarriageReturn(bool elevate)
+    {
+        var script = string.Join("\r\n", "cd '/' || exit 1", "for d in *; do", "done");
+
+        var built = SshSession.BuildCommand(script, elevate);
+
+        Assert.DoesNotContain('\r', built);
+        Assert.Contains("for d in *; do\n", built, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void BuildCommandLeavesLfScriptsUntouched()
+    {
+        const string script = "echo one\necho two";
+
+        Assert.Contains(script, SshSession.BuildCommand(script, elevate: false), StringComparison.Ordinal);
     }
 
     [Fact]

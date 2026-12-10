@@ -1,4 +1,4 @@
-using System.Security.Cryptography;
+﻿using System.Security.Cryptography;
 using System.Text;
 using Microsoft.Extensions.Logging;
 using Renci.SshNet;
@@ -32,10 +32,20 @@ public sealed class SshSession(ILogger<SshSession> log) : ISshSession
     private const string PathPrefix = "PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH; export PATH; ";
 
     /// <summary>Wraps a command for /bin/sh so pipes and redirects work, optionally under sudo.</summary>
-    public static string BuildCommand(string command, bool elevate) =>
-        elevate
-            ? "sudo -S -p '' /bin/sh -c " + Quote(PathPrefix + command)
-            : "/bin/sh -c " + Quote(PathPrefix + command);
+    public static string BuildCommand(string command, bool elevate)
+    {
+        // Several scripts are multi-line C# raw strings, and a raw string takes the line endings of
+        // the file it sits in. A Windows checkout with core.autocrlf (the default there, and what a
+        // CI runner uses) stores sources as CRLF, so every script reached the NAS with a stray \r on
+        // each line and /bin/sh failed with "$'{\r': command not found". Normalising here, at the one
+        // place every remote command passes through, means the result no longer depends on how
+        // anyone's checkout happens to store line endings.
+        var script = command.Replace("\r\n", "\n", StringComparison.Ordinal);
+
+        return elevate
+            ? "sudo -S -p '' /bin/sh -c " + Quote(PathPrefix + script)
+            : "/bin/sh -c " + Quote(PathPrefix + script);
+    }
 
     /// <summary>POSIX single-quoting: safe for paths containing spaces, quotes or dollar signs.</summary>
     public static string Quote(string value)
