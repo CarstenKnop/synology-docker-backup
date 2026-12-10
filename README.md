@@ -38,7 +38,7 @@ protected your PC"* the first time you run it. Choose **More info → Run anyway
 ships a `SHA256SUMS.txt` so you can verify the download instead of taking that on faith:
 
 ```powershell
-Get-FileHash .\SshDockerBackup-1.0.0-win-x64.zip -Algorithm SHA256
+Get-FileHash .\SshDockerBackup-*-win-x64.zip -Algorithm SHA256
 ```
 
 Nothing is installed and nothing runs in the background — it is one executable that reads its
